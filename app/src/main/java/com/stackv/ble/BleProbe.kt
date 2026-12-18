@@ -30,6 +30,7 @@ class BleProbe(private val context: Context) {
         fun onConnected(name: String?, address: String)
         fun onDisconnected()
         fun onServices(chars: List<CharInfo>)
+        fun onMtuChanged(mtu: Int) {}
         fun onWriteProgress(sent: Int, total: Int, done: Boolean, ok: Boolean, note: String)
     }
 
@@ -46,6 +47,9 @@ class BleProbe(private val context: Context) {
     private val found = LinkedHashMap<String, ScanResult>()
 
     var chars: List<CharInfo> = emptyList()
+        private set
+
+    var mtu: Int = 23
         private set
 
     private var writeChar: BluetoothGattCharacteristic? = null
@@ -137,6 +141,7 @@ class BleProbe(private val context: Context) {
         }
         gatt = null
         chars = emptyList()
+        mtu = 23
     }
 
     @SuppressLint("MissingPermission")
@@ -159,7 +164,7 @@ class BleProbe(private val context: Context) {
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 val name = try { g.device.name } catch (e: SecurityException) { null }
                 log("已连接：${name ?: "(无名)"} ${g.device.address}")
-                listener?.onConnected(name, g.device.address)
+                main.post { listener?.onConnected(name, g.device.address) }
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
                 val ok = g.discoverServices()
                 log("discoverServices() = $ok")
@@ -173,7 +178,8 @@ class BleProbe(private val context: Context) {
                 }
                 if (gatt === g) gatt = null
                 chars = emptyList()
-                listener?.onDisconnected()
+                mtu = 23
+                main.post { listener?.onDisconnected() }
             } else if (status != BluetoothGatt.GATT_SUCCESS) {
                 log("连接异常 status=$status newState=$newState")
             }
@@ -198,11 +204,15 @@ class BleProbe(private val context: Context) {
             }
             chars = list
             log("共 ${g.services.size} 个服务，${list.size} 个特征")
-            listener?.onServices(list)
+            val mtuRequested = g.requestMtu(247)
+            log("请求 MTU=247 → $mtuRequested")
+            main.post { listener?.onServices(list) }
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            this@BleProbe.mtu = mtu
             log("MTU = $mtu (status=$status)，单包有效载荷约 ${mtu - 3} 字节")
+            main.post { listener?.onMtuChanged(mtu) }
         }
 
         override fun onDescriptorWrite(
@@ -268,7 +278,7 @@ class BleProbe(private val context: Context) {
             writeOffset += lastChunkLen
             val total = writeData.size
             main.removeCallbacks(watchdog)
-            listener?.onWriteProgress(writeOffset, total, false, true, "")
+            main.post { listener?.onWriteProgress(writeOffset, total, false, true, "") }
             if (writeOffset >= total) {
                 finishWrite(true, "发送完成：$total 字节")
                 return
@@ -329,10 +339,10 @@ class BleProbe(private val context: Context) {
         chunk: Int,
         withResponse: Boolean,
         gapMs: Long
-    ) {
-        if (gatt == null) { log("还没连上，无法发送"); return }
-        if (writing) { log("上一笔传输还没结束"); return }
-        if (data.isEmpty()) { log("数据为空"); return }
+    ): Boolean {
+        if (gatt == null) { log("还没连上，无法发送"); return false }
+        if (writing) { log("上一笔传输还没结束"); return false }
+        if (data.isEmpty()) { log("数据为空"); return false }
         writeChar = char
         writeData = data
         writeChunk = chunk.coerceIn(1, 512)
@@ -343,6 +353,7 @@ class BleProbe(private val context: Context) {
         log("开始发送 ${data.size}B → ${char.uuid}，分片 ${writeChunk}B，" +
                 (if (withResponse) "带响应" else "无响应") + "，间隔 ${writeGapMs}ms")
         doWrite()
+        return true
     }
 
     fun cancelWrite() {
@@ -388,7 +399,9 @@ class BleProbe(private val context: Context) {
         writing = false
         main.removeCallbacks(watchdog)
         log(note)
-        listener?.onWriteProgress(writeOffset, writeData.size, true, ok, note)
+        val sent = writeOffset
+        val total = writeData.size
+        main.post { listener?.onWriteProgress(sent, total, true, ok, note) }
         writeChar = null
     }
 
