@@ -378,8 +378,8 @@ class SppClient(
         val key = (bid shl 8) or cid
         val deadline = System.currentTimeMillis() + timeoutMs
         synchronized(pendingLock) {
-            val q = pending[key]
             while (true) {
+                val q = pending[key]
                 if (q != null && q.isNotEmpty()) return q.removeFirst()
                 val remain = deadline - System.currentTimeMillis()
                 if (remain <= 0) return null
@@ -599,12 +599,18 @@ class SppClient(
         clearPending(15, 130)
         listener.onLog("发送 BindInitRequest seq=$seq")
         sendV2(15, 2, payload, "(BindInitRequest)")
-        val resp = awaitMessage(15, 130, 6000)
-        if (resp == null) {
-            listener.onLog("⚠️ BindInitResponse 超时")
-            return false
+        // 手表可能连续下发多条 CID=130（例如先一条 code!=0 的占位响应，再一条有效响应）
+        val deadline = System.currentTimeMillis() + 6000
+        var got = false
+        while (System.currentTimeMillis() < deadline) {
+            val resp = awaitMessage(15, 130, deadline - System.currentTimeMillis()) ?: break
+            if (parseBindInitResponse(resp.payload)) {
+                got = true
+                break
+            }
         }
-        return parseBindInitResponse(resp.payload)
+        if (!got) listener.onLog("⚠️ BindInitResponse 超时或无效")
+        return got
     }
 
     private fun parseBindInitResponse(payload: ByteArray): Boolean {
@@ -615,17 +621,22 @@ class SppClient(
                 return false
             }
             val code = MsgPack.toInt(vals.getOrNull(0)) ?: 0
-            val rOpenId = MsgPack.toStr(vals.getOrNull(1)) ?: ""
-            val version = MsgPack.toStr(vals.getOrNull(2)) ?: ""
+            fun clean(v: Any?): String = (MsgPack.toStr(v) ?: "").trim('\u0000', ' ', '\t', '\r', '\n')
+            val rOpenId = clean(vals.getOrNull(1))
+            val version = clean(vals.getOrNull(2))
             val packSize = MsgPack.toInt(vals.getOrNull(3)) ?: 0
             val state = MsgPack.toInt(vals.getOrNull(4)) ?: 0
-            val rDeviceId = MsgPack.toStr(vals.getOrNull(5)) ?: ""
-            val lastAppVersion = MsgPack.toStr(vals.getOrNull(6)) ?: ""
+            val rDeviceId = clean(vals.getOrNull(5))
+            val lastAppVersion = clean(vals.getOrNull(6))
             val rSeq = MsgPack.toInt(vals.getOrNull(8))
             val maxDataLength = MsgPack.toInt(vals.getOrNull(10)) ?: 0
-            val rMagic = MsgPack.toStr(vals.getOrNull(11)) ?: ""
-            listener.onLog("BindInitResponse: code=$code openId=${rOpenId.take(12)}… version=$version packSize=$packSize state=$state seq=$rSeq maxDataLength=$maxDataLength magicPhone=${if (rMagic.isEmpty()) "(空)" else rMagic}")
-            if (rSeq != null) bindSeq = rSeq
+            val rMagic = clean(vals.getOrNull(11))
+            listener.onLog("BindInitResponse: code=$code openId=${rOpenId.take(16)}… version=$version packSize=$packSize state=$state seq=$rSeq maxDataLength=$maxDataLength magicPhone=${if (rMagic.isEmpty()) "(空)" else rMagic}")
+            if (code != 0) {
+                listener.onLog("BindInitResponse code=$code，丢弃该条")
+                return false
+            }
+            if (rSeq != null && rSeq > 0) bindSeq = rSeq
             if (rOpenId.isNotEmpty()) saveOpenId(rOpenId)
             if (rDeviceId.isNotEmpty()) {
                 phoneDeviceId = rDeviceId
@@ -641,7 +652,7 @@ class SppClient(
             }
             if (packSize in 128..32000) chunkSize = packSize
             else if (maxDataLength in 128..32000) chunkSize = maxDataLength
-            code == 0
+            return rOpenId.isNotEmpty()
         } catch (e: Exception) {
             listener.onLog("解析 BindInitResponse 失败: ${e.message}")
             false
