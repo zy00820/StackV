@@ -14,14 +14,18 @@
     <uses-permission
         android:name="android.permission.ACCESS_FINE_LOCATION"
         android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
 
     <uses-feature
-        android:name="android.hardware.bluetooth_le"
+        android:name="android.hardware.bluetooth"
         android:required="true" />
 
     <application
         android:allowBackup="false"
         android:label="StackV"
+        android:usesCleartextTraffic="true"
         android:theme="@style/AppTheme">
 
         <activity

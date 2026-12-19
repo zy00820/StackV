@@ -1,11 +1,9 @@
 package com.stackv.ble
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
-import android.bluetooth.le.ScanResult
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -21,6 +19,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.OpenableColumns
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -35,18 +34,18 @@ import android.widget.Toast
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileWriter
+import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.UUID
 
 /**
- * 极简四步：连接设备 → 上传文件 → 传输到手表 → 安装应用。
- * 写入特征与安装指令自动选择，长按「安装应用」可手动覆盖。
+ * 四步流程：连接设备 → 上传文件 → 传输到手表 → 安装应用。
+ * 通过经典蓝牙 SPP 与蓝河手表通信。
  */
-class MainActivity : Activity(), BleProbe.Listener {
+class MainActivity : Activity(), SppClient.Listener {
 
-    private lateinit var probe: BleProbe
+    private lateinit var api: SppClient
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("stackv_config", MODE_PRIVATE) }
 
@@ -58,28 +57,33 @@ class MainActivity : Activity(), BleProbe.Listener {
     private lateinit var fileView: TextView
     private lateinit var sendBtn: Button
     private lateinit var sendState: TextView
+    private lateinit var urlView: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var progressText: TextView
     private lateinit var installBtn: Button
     private lateinit var installState: TextView
+    private lateinit var installHint: TextView
 
+    private var connected = false
     private var connectedName: String? = null
-    private var chars: List<CharInfo> = emptyList()
-    private var writeInfo: CharInfo? = null
+    private var connectedMac: String? = null
+    private var phaseText = "未连接"
+    private var businessReady = false
+
     private var fileBytes: ByteArray? = null
     private var fileName: String = ""
+    private var fileMd5: String = ""
+    private var appId: String = ""
     private var transferDone = false
     private var transferRunning = false
-    private var installSending = false
+    private var installRunning = false
+    private var httpServer: LocalHttpServer? = null
 
-    private var scanList: List<ScanResult> = emptyList()
+    private var scanList: List<SppClient.DeviceItem> = emptyList()
     private var scanDialog: AlertDialog? = null
     private var scanAdapter: ArrayAdapter<String>? = null
     private var pendingAfterPermission = false
     private var pendingAfterEnable = false
-
-    private val subQueue = ArrayList<CharInfo>()
-    private var subRunning = false
 
     private val logBuf = StringBuilder()
     private var logWriter: BufferedWriter? = null
@@ -87,15 +91,13 @@ class MainActivity : Activity(), BleProbe.Listener {
 
     private val scanTimeout = Runnable {
         if (scanDialog != null) {
-            probe.stopScan()
-            if (scanList.isEmpty()) scanDialog?.setTitle("未发现设备，可点「重新扫描」")
+            api.stopScan()
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        probe = BleProbe(this)
-        probe.listener = this
+        api = SppClient(this, prefs, this)
         initLogFile()
         setContentView(buildUi())
         updateUi()
@@ -104,7 +106,9 @@ class MainActivity : Activity(), BleProbe.Listener {
     override fun onDestroy() {
         super.onDestroy()
         main.removeCallbacksAndMessages(null)
-        probe.close()
+        api.stopScan()
+        api.disconnect()
+        httpServer?.stop()
         try {
             logWriter?.close()
         } catch (_: Exception) {
@@ -256,6 +260,10 @@ class MainActivity : Activity(), BleProbe.Listener {
 
         connectState = makeState()
         connectBtn = makeButton("扫描并连接") { onConnectClicked() }
+        connectBtn.setOnLongClickListener {
+            showManualConnect()
+            true
+        }
         root.addView(stepCard("1", "连接设备", connectState, connectBtn))
 
         pickState = makeState()
@@ -268,6 +276,11 @@ class MainActivity : Activity(), BleProbe.Listener {
         root.addView(stepCard("2", "上传文件", pickState, pickBtn, listOf(fileView)))
 
         sendState = makeState()
+        urlView = TextView(this).apply {
+            text = ""
+            textSize = 11f
+            setTextColor(color("#5B616D"))
+        }
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
@@ -278,70 +291,64 @@ class MainActivity : Activity(), BleProbe.Listener {
             textSize = 12f
             setTextColor(color("#8A909C"))
         }
-        sendBtn = makeButton("传输到手表") { sendFile() }
-        root.addView(stepCard("3", "传输到手表", sendState, sendBtn, listOf(progressBar, progressText)))
+        sendBtn = makeButton("准备安装包") { prepareTransfer() }
+        root.addView(stepCard("3", "传输到手表", sendState, sendBtn, listOf(urlView, progressBar, progressText)))
 
         installState = makeState().apply { text = "先完成传输" }
-        val installHint = TextView(this).apply {
-            text = "长按下方按钮可设置安装指令与特征"
+        installHint = TextView(this).apply {
+            text = "安装由手表从手机下载安装包完成"
             textSize = 11f
             setTextColor(color("#9AA0AC"))
         }
         installBtn = makeButton("安装应用") { install() }
-        installBtn.setOnLongClickListener {
-            showAdvanced()
-            true
-        }
         root.addView(stepCard("4", "安装应用", installState, installBtn, listOf(installHint)))
 
         return ScrollView(this).apply { addView(root) }
     }
 
     private fun updateUi() {
-        val connected = probe.isConnected && connectedName != null
-        statusView.text = if (connected) "已连接 · $connectedName" else "未连接"
-        statusView.background = roundedBg(if (connected) color("#E8F7EE") else color("#ECEEF2"), radiusDp = 10)
-        statusView.setTextColor(if (connected) color("#147A46") else color("#5B616D"))
+        runOnUiThread {
+            statusView.text = if (connected) "已连接 · ${connectedName ?: connectedMac} · $phaseText" else "未连接"
+            statusView.background = roundedBg(if (connected) color("#E8F7EE") else color("#ECEEF2"), radiusDp = 10)
+            statusView.setTextColor(if (connected) color("#147A46") else color("#5B616D"))
 
-        if (connected) {
-            connectBtn.text = "断开连接"
-            setButtonStyle(connectBtn, primary = false, enabled = true)
-        } else {
-            connectBtn.text = "扫描并连接"
-            setButtonStyle(connectBtn, primary = true, enabled = true)
+            if (connected) {
+                connectBtn.text = "断开连接"
+                setButtonStyle(connectBtn, primary = false, enabled = true)
+            } else {
+                connectBtn.text = "扫描并连接"
+                setButtonStyle(connectBtn, primary = true, enabled = true)
+            }
+            connectState.text = phaseText
+            connectState.setTextColor(if (connected) color("#147A46") else color("#8A909C"))
+
+            val canPick = !transferRunning && !installRunning
+            setButtonStyle(pickBtn, primary = false, enabled = canPick)
+            pickState.text = if (fileBytes != null) "已选择" else "未选择"
+            pickState.setTextColor(if (fileBytes != null) color("#147A46") else color("#8A909C"))
+
+            setButtonStyle(sendBtn, primary = true, enabled = fileBytes != null && !transferRunning && !installRunning)
+            sendState.text = when {
+                fileBytes == null -> "请先选择文件"
+                transferRunning -> "准备中…"
+                transferDone -> "安装包服务就绪"
+                else -> "点击启动本地 HTTP 服务"
+            }
+            sendState.setTextColor(if (transferDone) color("#147A46") else color("#8A909C"))
+
+            val canInstall = connected && fileBytes != null && transferDone && !installRunning
+            setButtonStyle(installBtn, primary = true, enabled = canInstall)
+            if (!installRunning && !businessReady && installState.text != "安装失败") {
+                // 保持提示，但可由按钮触发
+            }
         }
-        connectState.text = if (connected) "已连接" else "未连接"
-        connectState.setTextColor(if (connected) color("#147A46") else color("#8A909C"))
-
-        val canPick = !transferRunning && !installSending
-        setButtonStyle(pickBtn, primary = false, enabled = canPick)
-        pickState.text = if (fileBytes != null) "已选择" else "未选择"
-        pickState.setTextColor(if (fileBytes != null) color("#147A46") else color("#8A909C"))
-
-        val canSend = connected && writeInfo != null && fileBytes != null && !transferRunning && !installSending
-        setButtonStyle(sendBtn, primary = true, enabled = canSend)
-        sendState.text = when {
-            !connected -> "请先连接手表"
-            writeInfo == null -> "未找到可写特征"
-            fileBytes == null -> "请先选择文件"
-            transferRunning -> "传输中…"
-            transferDone -> "传输完成"
-            else -> "MTU ${probe.mtu} · 分片 ${(probe.mtu - 3).coerceAtLeast(20)}B"
-        }
-        sendState.setTextColor(if (transferDone) color("#147A46") else color("#8A909C"))
-
-        setButtonStyle(
-            installBtn,
-            primary = true,
-            enabled = connected && transferDone && !transferRunning && !installSending
-        )
     }
 
     // ---------------- 步骤 1：连接设备 ----------------
 
     private fun onConnectClicked() {
-        if (probe.isConnected || connectedName != null) {
-            probe.disconnect()
+        if (connected || connectedName != null) {
+            api.disconnect()
         } else {
             startConnectFlow()
         }
@@ -363,7 +370,7 @@ class MainActivity : Activity(), BleProbe.Listener {
             requestPermissions(requiredPerms(), REQ_PERM)
             return
         }
-        val a = probe.adapter
+        val a = BluetoothAdapter.getDefaultAdapter()
         if (a == null) {
             toast("本机没有蓝牙适配器")
             return
@@ -377,6 +384,8 @@ class MainActivity : Activity(), BleProbe.Listener {
             }
             return
         }
+        // 先展示已配对设备，同时开始扫描
+        scanList = api.bondedDevices()
         openDevicePicker()
     }
 
@@ -401,155 +410,152 @@ class MainActivity : Activity(), BleProbe.Listener {
     }
 
     private fun openDevicePicker() {
-        scanList = emptyList()
         scanAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, ArrayList<String>())
         val dialog = AlertDialog.Builder(this)
-            .setTitle("选择手表")
+            .setTitle("选择手表（长按可手动输入 MAC）")
             .setAdapter(scanAdapter) { _, which ->
                 val r = scanList.getOrNull(which) ?: return@setAdapter
-                probe.stopScan()
+                api.stopScan()
                 scanDialog?.dismiss()
-                probe.connect(r.device)
+                api.connect(r.mac)
             }
             .setNegativeButton("取消") { d, _ ->
-                probe.stopScan()
+                api.stopScan()
                 d.dismiss()
             }
             .setNeutralButton("重新扫描", null)
             .setOnDismissListener {
                 main.removeCallbacks(scanTimeout)
-                probe.stopScan()
+                api.stopScan()
                 scanDialog = null
             }
             .create()
         dialog.setOnShowListener {
             dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener { restartScan() }
+            dialog.listView?.setOnLongClickListener {
+                showManualConnect()
+                true
+            }
         }
         scanDialog = dialog
         dialog.show()
+        renderScanDevices(scanList)
         restartScan()
     }
 
     private fun restartScan() {
-        scanList = emptyList()
-        scanAdapter?.clear()
-        scanAdapter?.notifyDataSetChanged()
+        scanList = api.bondedDevices()
+        renderScanDevices(scanList)
         scanDialog?.setTitle("选择手表（搜索中…）")
         main.removeCallbacks(scanTimeout)
-        probe.startScan("")
+        api.startScan()
         main.postDelayed(scanTimeout, 12000)
     }
 
-    private fun displayName(r: ScanResult): String =
-        r.scanRecord?.deviceName
-            ?: runCatching { r.device.name }.getOrNull()
-            ?: "未知设备"
-
-    private fun isWatchLike(name: String): Boolean {
-        val n = name.uppercase(Locale.US)
-        return n.contains("WATCH") || n.contains("IQOO") || n.contains("VIVO") ||
-                n.contains("BLUE") || n.contains("GT")
-    }
-
-    override fun onScanResults(list: List<ScanResult>) {
-        if (scanDialog == null) return
-        val sorted = list.sortedWith(
-            compareBy<ScanResult> { if (isWatchLike(displayName(it))) 0 else 1 }
-                .thenByDescending { it.rssi }
-        )
-        scanList = sorted
+    private fun renderScanDevices(list: List<SppClient.DeviceItem>) {
         scanAdapter?.let { ad ->
             ad.clear()
-            ad.addAll(sorted.map { r ->
-                "${displayName(r)}    ${r.rssi} dBm    ${r.device.address}"
+            ad.addAll(list.map { d ->
+                val tag = if (d.bonded) "已配对" else (d.rssi?.let { "$it dBm" } ?: "未配对")
+                "${d.name}    $tag    ${d.mac}"
             })
             ad.notifyDataSetChanged()
         }
-        if (sorted.isNotEmpty()) {
-            scanDialog?.setTitle("选择手表（${sorted.size}）")
+        if (list.isNotEmpty()) scanDialog?.setTitle("选择手表（${list.size}）")
+    }
+
+    private fun showManualConnect() {
+        val edit = EditText(this).apply {
+            hint = "AA:BB:CC:DD:EE:FF"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setSingleLine(true)
+            setText(prefs.getString("last_mac", "") ?: "")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("手动输入手表 MAC")
+            .setView(edit)
+            .setPositiveButton("连接") { _, _ ->
+                val mac = edit.text.toString().trim().uppercase(Locale.US)
+                if (mac.matches(Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$"))) {
+                    prefs.edit().putString("last_mac", mac).apply()
+                    api.stopScan()
+                    scanDialog?.dismiss()
+                    api.connect(mac)
+                } else {
+                    toast("MAC 格式不正确")
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    // ---------------- SppClient 回调 ----------------
+
+    override fun onScanDevices(list: List<SppClient.DeviceItem>) {
+        scanList = list
+        runOnUiThread { renderScanDevices(list) }
+    }
+
+    override fun onLog(msg: String) {
+        appendLog(msg)
+    }
+
+    override fun onConnectionChanged(connected: Boolean, name: String?, mac: String?) {
+        this.connected = connected
+        if (connected) {
+            connectedName = name
+            connectedMac = mac
+        } else {
+            connectedName = null
+            connectedMac = null
+            businessReady = false
+        }
+        updateUi()
+    }
+
+    override fun onPhaseChanged(phase: String) {
+        phaseText = phase
+        updateUi()
+    }
+
+    override fun onBusinessReady(ready: Boolean, summary: String) {
+        businessReady = ready
+        main.post {
+            installState.text = if (ready) "可以安装" else summary
+            installState.setTextColor(if (ready) color("#147A46") else color("#C0392B"))
+            updateUi()
         }
     }
 
-    // ---------------- BleProbe 回调 ----------------
-
-    override fun onConnected(name: String?, address: String) {
-        connectedName = name ?: address
-        transferDone = false
-        transferRunning = false
-        installSending = false
-        progressBar.progress = 0
-        progressText.text = ""
-        installState.text = "先完成传输"
-        installState.setTextColor(color("#8A909C"))
-        updateUi()
-    }
-
-    override fun onDisconnected() {
-        connectedName = null
-        chars = emptyList()
-        writeInfo = null
-        transferDone = false
-        transferRunning = false
-        installSending = false
-        subQueue.clear()
-        progressBar.progress = 0
-        progressText.text = ""
-        installState.text = "先完成传输"
-        installState.setTextColor(color("#8A909C"))
-        updateUi()
-    }
-
-    override fun onServices(list: List<CharInfo>) {
-        chars = list
-        writeInfo = resolveWriteInfo(list)
-        subQueue.clear()
-        subQueue.addAll(list.filter { it.canNotify })
-        subRunning = false
-        subscribeNext()
-        if (writeInfo == null) {
-            toast("没有找到可写特征")
+    override fun onInstallAccepted(code: Int, raw: String) {
+        main.post {
+            installRunning = false
+            if (code == 0) {
+                installState.text = "手表已接受安装请求"
+                installState.setTextColor(color("#147A46"))
+                progressBar.progress = 5
+                progressText.text = "等待手表下载安装包…"
+            } else {
+                installState.text = "安装被拒绝 (code=$code)"
+                installState.setTextColor(color("#C0392B"))
+            }
+            updateUi()
         }
-        updateUi()
     }
 
-    override fun onMtuChanged(mtu: Int) {
-        updateUi()
-    }
-
-    private fun resolveWriteInfo(list: List<CharInfo>): CharInfo? {
-        val candidates = list.filter { it.canWrite }
-        if (candidates.isEmpty()) return null
-        val preferred = prefs.getString(KEY_WRITE_UUID, "").orEmpty().trim()
-        if (preferred.isNotEmpty()) {
-            candidates.firstOrNull { it.uuid.toString().equals(preferred, ignoreCase = true) }
-                ?.let { return it }
+    override fun onInstallProgress(cid: Int, text: String) {
+        appendLog(text)
+        main.post {
+            progressText.text = text
+            if (cid == 132) progressBar.progress = (progressBar.progress.coerceAtLeast(5))
         }
-        return candidates.sortedWith(
-            compareBy<CharInfo> { if (isSigBase(it.serviceUuid)) 1 else 0 }
-                .thenBy { if (it.preferResponse) 0 else 1 }
-                .thenBy { if (it.canNotify) 0 else 1 }
-        ).firstOrNull()
-    }
-
-    private fun isSigBase(uuid: UUID): Boolean =
-        uuid.toString().lowercase(Locale.US).endsWith("-0000-1000-8000-00805f9b34fb")
-
-    private fun subscribeNext() {
-        if (subRunning || subQueue.isEmpty()) return
-        val info = subQueue.removeAt(0)
-        subRunning = true
-        probe.enableNotify(info)
-        main.postDelayed({
-            subRunning = false
-            subscribeNext()
-        }, 250)
     }
 
     // ---------------- 步骤 2：上传文件 ----------------
 
     private fun pickFile() {
-        if (transferRunning || installSending) {
-            toast("正在传输，请稍候")
+        if (transferRunning || installRunning) {
+            toast("正在处理，请稍候")
             return
         }
         val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -564,7 +570,7 @@ class MainActivity : Activity(), BleProbe.Listener {
         if (requestCode == REQ_ENABLE) {
             if (pendingAfterEnable) {
                 pendingAfterEnable = false
-                if (probe.adapter?.isEnabled == true) openDevicePicker()
+                if (BluetoothAdapter.getDefaultAdapter()?.isEnabled == true) startConnectFlow()
             }
             return
         }
@@ -574,13 +580,18 @@ class MainActivity : Activity(), BleProbe.Listener {
             val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
             fileBytes = bytes
             fileName = queryName(uri)
+            fileMd5 = SppClient.md5Hex(bytes)
+            appId = fileName.removeSuffix(".rpk").removeSuffix(".RPK")
+                .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .ifEmpty { "app" }
             transferDone = false
             progressBar.progress = 0
             progressText.text = ""
+            urlView.text = ""
             installState.text = "先完成传输"
             installState.setTextColor(color("#8A909C"))
-            fileView.text = "$fileName  ·  ${formatSize(bytes.size)}"
-            appendLog("已选择文件：$fileName (${bytes.size} B)")
+            fileView.text = "$fileName  ·  ${formatSize(bytes.size)}  ·  md5=$fileMd5\nappId=$appId"
+            appendLog("已选择文件：$fileName (${bytes.size} B) md5=$fileMd5 appId=$appId")
             updateUi()
         } catch (e: Exception) {
             toast("读取文件失败：${e.message}")
@@ -588,7 +599,7 @@ class MainActivity : Activity(), BleProbe.Listener {
     }
 
     private fun queryName(uri: Uri): String {
-        var name = uri.lastPathSegment ?: "file"
+        var name = uri.lastPathSegment ?: "file.rpk"
         try {
             contentResolver.query(uri, null, null, null, null)?.use { c ->
                 val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -599,166 +610,74 @@ class MainActivity : Activity(), BleProbe.Listener {
         return name
     }
 
-    // ---------------- 步骤 3：传输到手表 ----------------
+    // ---------------- 步骤 3：准备 HTTP 服务 ----------------
 
-    private fun sendFile() {
-        val info = writeInfo
+    private fun prepareTransfer() {
         val data = fileBytes
-        if (!probe.isConnected) {
-            toast("请先连接手表")
-            return
-        }
-        if (info == null) {
-            toast("没有可写特征")
-            return
-        }
         if (data == null) {
             toast("请先选择文件")
             return
         }
-        if (transferRunning || installSending) return
-
+        if (transferRunning) return
         transferRunning = true
-        transferDone = false
-        progressBar.progress = 0
-        progressText.text = "准备传输…"
-        installState.text = "先完成传输"
-        installState.setTextColor(color("#8A909C"))
         updateUi()
-
-        val chunk = (probe.mtu - 3).coerceAtLeast(20)
-        val started = probe.send(info.characteristic, data, chunk, info.preferResponse, 15L)
-        if (!started) {
-            transferRunning = false
-            progressText.text = "发送失败"
-            updateUi()
-        }
+        Thread {
+            try {
+                httpServer?.stop()
+                val srv = LocalHttpServer(data, fileName) { msg -> appendLog(msg) }
+                val port = srv.start()
+                httpServer = srv
+                val ip = LocalHttpServer.lanIp()
+                val encoded = URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
+                val url = if (ip != null) "http://$ip:$port/$encoded" else "http://127.0.0.1:$port/$encoded"
+                main.post {
+                    transferRunning = false
+                    transferDone = true
+                    urlView.text = url
+                    progressBar.progress = 0
+                    progressText.text = if (ip != null) "本地服务已启动，等待手表下载" else "未检测到局域网 IP，请连接 Wi-Fi"
+                    installState.text = if (businessReady) "可以安装" else "等待握手完成"
+                    installState.setTextColor(if (businessReady) color("#147A46") else color("#8A909C"))
+                    appendLog("本地 HTTP 服务: $url")
+                    updateUi()
+                }
+            } catch (e: Exception) {
+                main.post {
+                    transferRunning = false
+                    transferDone = false
+                    progressText.text = "启动失败: ${e.message}"
+                    updateUi()
+                }
+            }
+        }.start()
     }
 
-    override fun onWriteProgress(sent: Int, total: Int, done: Boolean, ok: Boolean, note: String) {
-        if (installSending) {
-            if (!done) return
-            installSending = false
-            if (ok) {
-                installState.text = "安装指令已发送"
-                installState.setTextColor(color("#147A46"))
-            } else {
-                installState.text = "安装失败：$note"
-                installState.setTextColor(color("#C0392B"))
-            }
-            updateUi()
-            return
-        }
-        if (!transferRunning) return
-
-        val pct = if (total > 0) (sent * 100L / total).toInt().coerceIn(0, 100) else 0
-        progressBar.progress = pct
-        if (done) {
-            transferRunning = false
-            if (ok) {
-                transferDone = true
-                progressText.text = "传输完成 · ${formatSize(total)}"
-                installState.text = "可以安装"
-                installState.setTextColor(color("#147A46"))
-            } else {
-                transferDone = false
-                progressText.text = "传输失败：$note"
-                progressText.setTextColor(color("#C0392B"))
-            }
-            updateUi()
-        } else {
-            progressText.setTextColor(color("#8A909C"))
-            progressText.text = "传输中 $pct%  ${formatSize(sent)} / ${formatSize(total)}"
-        }
-    }
-
-    // ---------------- 步骤 4：安装应用 ----------------
+    // ---------------- 步骤 4：安装 ----------------
 
     private fun install() {
-        if (!probe.isConnected) {
+        if (!connected) {
             toast("请先连接手表")
             return
         }
-        val info = resolveInstallInfo()
-        if (info == null) {
-            installState.text = "未找到安装特征"
+        val data = fileBytes
+        if (data == null || !transferDone) {
+            toast("请先准备安装包")
             return
         }
-        val hex = prefs.getString(KEY_INSTALL_HEX, DEFAULT_INSTALL_HEX) ?: DEFAULT_INSTALL_HEX
-        val cmd = Hex.parse(hex)
-        if (cmd == null) {
-            installState.text = "安装指令 HEX 格式错误"
-            installState.setTextColor(color("#C0392B"))
+        if (installRunning) return
+        val url = urlView.text.toString().trim()
+        if (!url.startsWith("http")) {
+            toast("安装包地址无效，请重新准备传输")
             return
         }
-        if (cmd.isEmpty()) {
-            installState.text = "无安装指令，等待手表自动安装"
-            return
-        }
-        if (transferRunning || installSending) return
-
-        installSending = true
-        installState.text = "安装指令发送中…"
+        installRunning = true
+        installState.text = "发送安装请求…"
         installState.setTextColor(color("#8A909C"))
         updateUi()
-        val ok = probe.send(info.characteristic, cmd, cmd.size, info.preferResponse, 0L)
-        if (!ok) {
-            installSending = false
-            installState.text = "发送失败：链路忙"
-            installState.setTextColor(color("#C0392B"))
-            updateUi()
-        }
-    }
-
-    private fun resolveInstallInfo(): CharInfo? {
-        val preferred = prefs.getString(KEY_INSTALL_UUID, "").orEmpty().trim()
-        if (preferred.isNotEmpty()) {
-            chars.firstOrNull { it.uuid.toString().equals(preferred, ignoreCase = true) }
-                ?.let { return it }
-        }
-        return writeInfo
-    }
-
-    private fun showAdvanced() {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), 0)
-        }
-        fun field(label: String, hint: String, key: String, def: String): EditText {
-            container.addView(TextView(this).apply {
-                text = label
-                textSize = 12f
-                setTextColor(color("#666C78"))
-                setPadding(0, dp(10), 0, dp(2))
-            })
-            val e = EditText(this).apply {
-                this.hint = hint
-                setText(prefs.getString(key, def) ?: def)
-                textSize = 13f
-                setSingleLine(true)
-            }
-            container.addView(e)
-            return e
-        }
-        val writeField = field("写入特征 UUID", "留空自动选择", KEY_WRITE_UUID, "")
-        val installHexField = field("安装指令 HEX", "默认 01", KEY_INSTALL_HEX, DEFAULT_INSTALL_HEX)
-        val installCharField = field("安装特征 UUID", "留空同写入特征", KEY_INSTALL_UUID, "")
-
-        AlertDialog.Builder(this)
-            .setTitle("高级设置")
-            .setView(container)
-            .setPositiveButton("保存") { _, _ ->
-                prefs.edit()
-                    .putString(KEY_WRITE_UUID, writeField.text.toString().trim())
-                    .putString(KEY_INSTALL_HEX, installHexField.text.toString().trim().ifEmpty { DEFAULT_INSTALL_HEX })
-                    .putString(KEY_INSTALL_UUID, installCharField.text.toString().trim())
-                    .apply()
-                if (chars.isNotEmpty()) writeInfo = resolveWriteInfo(chars)
-                updateUi()
-                toast("已保存")
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        api.sendInstallRequest(appId, fileName, data.size, url, fileMd5, "")
+        Thread {
+            api.awaitInstallAccepted(12000)
+        }.start()
     }
 
     // ---------------- 日志 ----------------
@@ -775,7 +694,7 @@ class MainActivity : Activity(), BleProbe.Listener {
     private fun appendLog(msg: String) {
         val line = "${timeFmt.format(Date())}  $msg"
         logBuf.append(line).append('\n')
-        if (logBuf.length > 40000) logBuf.delete(0, logBuf.length - 30000)
+        if (logBuf.length > 60000) logBuf.delete(0, logBuf.length - 45000)
         try {
             logWriter?.run {
                 write(line)
@@ -784,10 +703,6 @@ class MainActivity : Activity(), BleProbe.Listener {
             }
         } catch (_: Exception) {
         }
-    }
-
-    override fun log(msg: String) {
-        appendLog(msg)
     }
 
     private fun showLog() {
@@ -829,9 +744,5 @@ class MainActivity : Activity(), BleProbe.Listener {
         private const val REQ_PERM = 1
         private const val REQ_FILE = 2
         private const val REQ_ENABLE = 3
-        private const val KEY_WRITE_UUID = "write_uuid"
-        private const val KEY_INSTALL_HEX = "install_hex"
-        private const val KEY_INSTALL_UUID = "install_uuid"
-        private const val DEFAULT_INSTALL_HEX = "01"
     }
 }
